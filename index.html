@@ -1,0 +1,734 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Masjid as Sabr – Essen bestellen (v8.3)</title>
+    <!-- TailwindCSS (CDN) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React 18 + ReactDOM (CDN) -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <!-- Babel Standalone für JSX im Browser (nur für schnelle Deploys; Produktion: bitte builden) -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <meta name="color-scheme" content="light" />
+    <meta name="description" content="Masjid as Sabr – Web-App zum Bestellen (Tacos, Hotdog, Kinder Menü, Pommes, Getränke). Lieferung nur Schönbühl. Zahlung Bar/TWINT.">
+  </head>
+  <body class="bg-neutral-50 text-neutral-900">
+    <noscript>
+      <div class="p-4 text-center">Diese App benötigt JavaScript.</div>
+    </noscript>
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useEffect, useMemo, useState } = React;
+
+      // Preise (CHF)
+      const PRICES = {
+        taco: 12,
+        tacoMenuWater: 19,
+        tacoMenuSweet: 20,
+        hotdog: 5,
+        hotdogMenuWater: 12,
+        hotdogMenuSweet: 13,
+        pommes: 5,
+        water: 2,
+        sweetDrink: 3,
+        kidsMenuWater: 10,
+        kidsMenuSweet: 11,
+        delivery: 2,
+      };
+
+      // Telegram-Konfiguration (Achtung: im Frontend sichtbar)
+      const TELEGRAM_BOT_TOKEN = "8308121787:AAH2FYwPThxHupxrpXqHEV3GHReT-l9nbuQ"; // z. B. 123456789:ABCdef...
+      const TELEGRAM_CHAT_ID   = "7157004121";   // z. B. 123456789 (oder -100... für Kanäle)
+      const TG_POLL_INTERVAL_MS = 5000; // alle 5s Updates holen
+      const TG_ENABLE_POLLING = true;   // auf false setzen, wenn ihr Webhook/Push verwendet
+
+      const isTelegramConfigured = () => Boolean(
+        TELEGRAM_BOT_TOKEN && !String(TELEGRAM_BOT_TOKEN).startsWith("PASTE") &&
+        TELEGRAM_CHAT_ID && !String(TELEGRAM_CHAT_ID).startsWith("PASTE")
+      );
+
+      // Utils
+      const currency = (n) => `${n.toFixed(2)} CHF`;
+      const uid = () => Math.random().toString(36).slice(2);
+      function formatDuration(ms) {
+        const s = Math.floor(ms / 1000);
+        const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+        const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+        const ss = String(Math.floor(s % 60)).padStart(2, '0');
+        return `${hh}:${mm}:${ss}`;
+      }
+      function canCancelOrder(createdAt, now = Date.now()) { return now - createdAt <= 15 * 60 * 1000; }
+      function statusLabel(s) {
+        if (s === 'ack') return 'Bestellung angekommen!';
+        if (s === 'ready') return 'Bereit';
+        if (s === 'cancelled') return 'Storniert';
+        return 'Aktiv';
+      }
+
+      function App() {
+        // Navigation
+        const [view, setView] = useState("home");
+        const [history, setHistory] = useState([]);
+        const go = (v) => { setHistory((h) => [...h, view]); setView(v); };
+        const back = () => setHistory((h) => { if (!h.length) return h; const prev = h[h.length - 1]; setView(prev); return h.slice(0, -1); });
+
+        const [notice, setNotice] = useState(null);
+
+        // Warenkorb & Käuferdaten
+        const [cart, setCart] = useState([]);
+        const [buyer, setBuyer] = useState({ name: "", phone: "", address: "", remarks: "" });
+        const [orderType, setOrderType] = useState(null); // 'delivery' | 'dinein'
+        const [payMethod, setPayMethod] = useState(null); // 'BAR' | 'TWINT'
+        const [sending, setSending] = useState(false);
+        const cartSubtotal = useMemo(() => cart.reduce((s, it) => s + it.unitPrice * it.qty, 0), [cart]);
+        const deliveryFee = (orderType === 'delivery' && cart.length > 0) ? PRICES.delivery : 0;
+        const total = cartSubtotal + deliveryFee;
+
+        const [lastOrder, setLastOrder] = useState(null); // { readyAt?: number, status: 'active'|'ack'|'ready'|'cancelled', ... }
+
+        // Katalog-Flow
+        const [currentCategory, setCurrentCategory] = useState(null); // 'tacos'|'hotdog'|'kids'|'drinks'|'pommes'
+        const [menuContext, setMenuContext] = useState(null); // 'taco'|'hotdog'|'kids'|null
+        const [sweetLabel, setSweetLabel] = useState("");
+
+        const addToCart = (item) => {
+          setCart((c) => {
+            const idx = c.findIndex((x) => x.name === item.name && x.unitPrice === item.unitPrice && (x.note || "") === (item.note || ""));
+            if (idx >= 0) { const copy = [...c]; copy[idx] = { ...copy[idx], qty: copy[idx].qty + item.qty }; return copy; }
+            return [...c, { ...item, id: uid() }];
+          });
+        };
+        const inc = (id) => setCart((c) => c.map((x) => (x.id === id ? { ...x, qty: x.qty + 1 } : x)));
+        const dec = (id) => setCart((c) => c.map((x) => (x.id === id ? { ...x, qty: Math.max(1, x.qty - 1) } : x)));
+        const removeItem = (id) => setCart((c) => c.filter((x) => x.id !== id));
+
+        const chooseCategory = (cat) => {
+          if (cat === 'drinks') { setCurrentCategory('drinks'); setMenuContext(null); go('chooseDrink'); return; }
+          setCurrentCategory(cat); go('chooseSingleOrMenu');
+        };
+
+        const addSingleFromCategory = () => {
+          if (currentCategory === "tacos") addToCart({ name: "🌮 Taco", qty: 1, unitPrice: PRICES.taco });
+          else if (currentCategory === "hotdog") addToCart({ name: "🌭 Hotdog", qty: 1, unitPrice: PRICES.hotdog });
+          else if (currentCategory === "pommes") addToCart({ name: "🍟 Pommes", qty: 1, unitPrice: PRICES.pommes });
+          else if (currentCategory === "drinks") { setMenuContext(null); go("chooseDrink"); return; }
+          setView("home"); setHistory([]);
+        };
+
+        const pressMenu = () => { if (currentCategory === "tacos") setMenuContext("taco"); if (currentCategory === "hotdog") setMenuContext("hotdog"); if (currentCategory === "kids") setMenuContext("kids"); go("chooseDrink"); };
+
+        const addMenuWithDrink = (drink) => {
+          const sweet = drink === "SWEET";
+          if (menuContext === "taco") {
+            addToCart({ name: `🌮 Taco Menü (${sweet ? `Süss: ${sweetLabel || "(bitte angeben)"}` : "Wasser"})`, qty: 1, unitPrice: sweet ? PRICES.tacoMenuSweet : PRICES.tacoMenuWater, note: sweet && !sweetLabel ? "Süssgetränk bitte präzisieren" : undefined, });
+          } else if (menuContext === "hotdog") {
+            addToCart({ name: `🌭 Hotdog Menü (${sweet ? `Süss: ${sweetLabel || "(bitte angeben)"}` : "Wasser"})`, qty: 1, unitPrice: sweet ? PRICES.hotdogMenuSweet : PRICES.hotdogMenuWater, note: sweet && !sweetLabel ? "Süssgetränk bitte präzisieren" : undefined, });
+          } else if (menuContext === "kids") {
+            addToCart({ name: `🧒 Kinder Menü (${sweet ? `Süss: ${sweetLabel || "(bitte angeben)"}` : "Wasser"})`, qty: 1, unitPrice: sweet ? PRICES.kidsMenuSweet : PRICES.kidsMenuWater, note: sweet && !sweetLabel ? "Süssgetränk bitte präzisieren" : undefined, });
+          } else {
+            if (drink === "WATER") addToCart({ name: "🥤 Wasser", qty: 1, unitPrice: PRICES.water });
+            else addToCart({ name: `🥤 Süssgetränk${sweetLabel ? `: ${sweetLabel}` : ""}`, qty: 1, unitPrice: PRICES.sweetDrink, note: sweetLabel ? undefined : "Bitte Getränk spezifizieren" });
+          }
+          setSweetLabel(""); setMenuContext(null); setCurrentCategory(null); setView("home"); setHistory([]);
+        };
+
+        const submitOrder = () => {
+          if (cart.length === 0) { alert("Warenkorb ist leer."); return; }
+          if (!orderType) { alert("Bitte zuerst auswählen: Hier essen oder Lieferung."); return; }
+          if (orderType === 'delivery') {
+            if (!buyer.name || !buyer.phone || !buyer.address) { alert("Bitte alle Lieferdaten (Name, Telefon, Adresse) ausfüllen."); return; }
+          } else {
+            if (!buyer.name) { alert("Bitte deinen Namen eingeben."); return; }
+          }
+          go("payment");
+        };
+
+        // Telegram – Sende-Funktion (unterstützt optional reply_markup)
+        const tgSend = async (text, replyMarkup) => {
+          if (!isTelegramConfigured()) return { ok: false, error: "Telegram ist nicht konfiguriert (Token/Chat-ID)." };
+          let resp;
+          try {
+            resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text, reply_markup: replyMarkup })
+            });
+          } catch (e) {
+            return { ok: false, error: `Netzwerkfehler: ${e?.message || e}` };
+          }
+          if (!resp.ok) { const body = await resp.text().catch(() => ""); return { ok: false, error: `Telegram-Fehler ${resp.status}: ${body}` }; }
+          const data = await resp.json().catch(() => ({}));
+          if (data?.ok === false) return { ok: false, error: data?.description || "Unbekannter Telegram-Fehler" };
+          return { ok: true };
+        };
+
+        const buildOrderText = (method, order) => {
+          const lines = [];
+          lines.push("🕌 Masjid as Sabr – Neue Bestellung");
+          lines.push(`🧾 ID: ${order.id}`);
+          lines.push(`🧭 Art: ${order.orderType === 'delivery' ? 'Lieferung' : 'Hier essen'}`);
+          lines.push("—");
+          lines.push(`👤 Kunde: ${order.buyer.name}`);
+          if (order.orderType === 'delivery') {
+            lines.push(`☎️ Telefon: ${order.buyer.phone}`);
+            lines.push(`🏠 Adresse: ${order.buyer.address}`);
+          } else {
+            lines.push(`🪑 Vor Ort`);
+          }
+          if (order.buyer.remarks) lines.push(`📝 Bemerkungen: ${order.buyer.remarks}`);
+          lines.push("");
+          lines.push("🛒 Warenkorb:");
+          order.items.forEach((it) => lines.push(`• ${it.name}${it.note ? ` [${it.note}]` : ""} × ${it.qty} = ${currency(it.qty * it.unitPrice)}`));
+          lines.push("—");
+          lines.push(`Zwischensumme: ${currency(order.totals.subtotal)}`);
+          if (order.orderType === 'delivery') lines.push(`Lieferung: ${currency(order.totals.delivery)}`);
+          lines.push(`TOTAL: ${currency(order.totals.total)}`);
+          lines.push("");
+          lines.push(`💳 Zahlung: ${method === "TWINT" ? "TWINT" : method === "BAR" ? "Bar" : "—"}`);
+          lines.push(`⏰ Zeitpunkt: ${new Date().toLocaleString()}`);
+          lines.push("");
+          lines.push("Bereit?");
+          return lines.join("\n");
+        };
+
+        const choosePaymentAndSend = async (method) => {
+          try {
+            setSending(true);
+            setPayMethod(method);
+            const order = {
+              id: uid(),
+              createdAt: Date.now(),
+              items: cart.map((x) => ({ ...x })),
+              buyer: { ...buyer },
+              totals: { subtotal: cartSubtotal, delivery: deliveryFee, total },
+              orderType: (orderType || 'delivery'),
+              payMethod: method,
+              status: "active",
+            };
+            // Inline-Button „Bereit ✅“ mit Callback-Daten READY:<ID>:<Name>
+            const replyMarkup = { inline_keyboard: [[{ text: 'Bereit ✅', callback_data: `READY:${order.id}:${order.buyer.name}` }]] };
+            const res = await tgSend(buildOrderText(method, order), replyMarkup);
+            if (!res.ok) setNotice(res.error || "Konnte Telegram-Nachricht nicht senden.");
+            setLastOrder(order);
+            setCart([]);
+            go("success");
+          } finally { setSending(false); }
+        };
+
+        // ORDER ACK via CustomEvent (Reserve)
+        useEffect(() => {
+          const handler = (e) => {
+            const id = e?.detail?.id;
+            setLastOrder((prev) => {
+              if (!prev || !id || prev.status === 'cancelled' || prev.id !== id) return prev || null;
+              return { ...prev, status: 'ack' };
+            });
+          };
+          window.addEventListener('order-ack', handler);
+          return () => window.removeEventListener('order-ack', handler);
+        }, []);
+
+        // Telegram-Polling: Inline-Button "Bereit" + /ready <ID>
+        useEffect(() => {
+          if (!TG_ENABLE_POLLING || !isTelegramConfigured()) return;
+          let alive = true;
+          let ticking = false;
+          const chatIdNum = Number(TELEGRAM_CHAT_ID);
+          const key = 'tg_updates_offset_v83_netlify';
+          const getOffset = () => { const s = localStorage.getItem(key); return s ? parseInt(s, 10) : undefined; };
+          const setOffset = (n) => localStorage.setItem(key, String(n));
+
+          const handleReady = (orderId, buyerNameFromCb) => {
+            setLastOrder((prev) => {
+              if (!prev || prev.id !== orderId || prev.status === 'cancelled') return prev || null;
+              const name = prev.buyer?.name || buyerNameFromCb || '';
+              setNotice(`${name}! Deine Bestellung ist bereit!`);
+              setTimeout(() => setNotice(null), 7000);
+              return { ...prev, status: 'ready', readyAt: Date.now() };
+            });
+          };
+
+          const tick = async () => {
+            if (ticking || !alive) return; ticking = true;
+            try {
+              const payload = { timeout: 0 };
+              const off = getOffset();
+              if (Number.isFinite(off)) payload.offset = off;
+              const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(() => null);
+              if (!resp || !resp.ok) return;
+              const data = await resp.json().catch(() => null);
+              if (!data?.ok || !Array.isArray(data?.result)) return;
+              let nextOffset = off;
+              for (const upd of data.result) {
+                nextOffset = Math.max(nextOffset ?? upd.update_id, upd.update_id + 1);
+                if (upd.callback_query) {
+                  const cb = upd.callback_query;
+                  if (cb?.message?.chat?.id !== chatIdNum) continue;
+                  const ds = String(cb.data || '').trim();
+                  const m = ds.match(/^READY:([^:]+):(.+)$/);
+                  if (m) {
+                    const orderId = m[1];
+                    const buyerName = m[2];
+                    handleReady(orderId, buyerName);
+                    try {
+                      await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ callback_query_id: cb.id, text: 'Als BEREIT markiert ✔️', show_alert: false }) });
+                    } catch {}
+                  }
+                  continue;
+                }
+                const msg = upd.message || upd.edited_message;
+                if (!msg || msg.chat?.id !== chatIdNum) continue;
+                const text = (msg.text || '').trim();
+                const m2 = text.match(/^\/ready\s+([A-Za-z0-9_-]+)$/i);
+                if (m2) handleReady(m2[1]);
+              }
+              if (Number.isFinite(nextOffset)) setOffset(nextOffset);
+            } finally { ticking = false; }
+          };
+          const timer = setInterval(tick, TG_POLL_INTERVAL_MS);
+          tick();
+          return () => { alive = false; clearInterval(timer); };
+        }, []);
+
+        // Timer
+        const [nowTick, setNowTick] = useState(Date.now());
+        useEffect(() => { const t = setInterval(() => setNowTick(Date.now()), 1000); return () => clearInterval(t); }, []);
+
+        const itemsCount = cart.reduce((n, it) => n + it.qty, 0);
+        const showCartFab = !(view === "order" || view === "payment" || view === "success" || view === "cancelled");
+        window.setViewFromChild = (v) => setView(v);
+
+        return (
+          <div className="min-h-screen">
+            {/* Topbar */}
+            <header className="sticky top-0 z-30 border-b bg-white/80 backdrop-blur">
+              <div className="mx-auto flex max-w-5xl items-center gap-3 p-3">
+                <button onClick={back} className="rounded-xl border px-3 py-2 text-sm hover:bg-neutral-50" aria-label="Zurück">← Zurück</button>
+                <h1 className="ml-1 text-xl font-semibold">Masjid as Sabr – 🍽️ Bestellen</h1>
+              </div>
+              {notice && (
+                <div className="mx-auto max-w-5xl px-3 pb-3 text-sm text-amber-800">
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">{notice}</div>
+                </div>
+              )}
+            </header>
+
+            <main className="mx-auto max-w-5xl p-4 pb-24">
+              {view === "home" && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+                    <Tile emoji="🌮" title="Tacos" onClick={() => chooseCategory('tacos')} />
+                    <Tile emoji="🌭" title="Hotdog" onClick={() => chooseCategory('hotdog')} />
+                    <Tile emoji="🧒" title="Kinder Menü" onClick={() => chooseCategory('kids')} />
+                    <Tile emoji="🥤" title="Getränke" onClick={() => chooseCategory('drinks')} />
+                    <Tile emoji="🍟" title="Pommes" onClick={() => chooseCategory('pommes')} />
+                  </div>
+                  {lastOrder && (
+                    <button onClick={() => setView('order')} className="w-full rounded-xl border bg-white p-4 text-left shadow-sm hover:bg-neutral-50">
+                      📦 Deine Bestellung ansehen
+                      <div className="text-xs text-neutral-600">Status: {statusLabel(lastOrder.status)} · Laufzeit: {formatDuration((lastOrder.readyAt ? (lastOrder.readyAt - lastOrder.createdAt) : (Date.now() - lastOrder.createdAt)))} </div>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {view === "chooseSingleOrMenu" && (
+                <ChooseSingleOrMenu
+                  currentCategory={currentCategory}
+                  addSingleFromCategory={addSingleFromCategory}
+                  pressMenu={pressMenu}
+                />
+              )}
+
+              {view === "chooseDrink" && (
+                <ChooseDrink
+                  menuContext={menuContext}
+                  sweetLabel={sweetLabel}
+                  setSweetLabel={setSweetLabel}
+                  addMenuWithDrink={addMenuWithDrink}
+                />
+              )}
+
+              {view === "cart" && (
+                <Cart
+                  cart={cart}
+                  inc={inc}
+                  dec={dec}
+                  removeItem={removeItem}
+                  cartSubtotal={cartSubtotal}
+                  total={total}
+                  deliveryFee={deliveryFee}
+                  orderType={orderType}
+                  setOrderType={setOrderType}
+                  buyer={buyer}
+                  setBuyer={setBuyer}
+                  submitOrder={submitOrder}
+                />
+              )}
+
+              {view === "payment" && (
+                <Payment sending={sending} choosePaymentAndSend={choosePaymentAndSend} orderType={orderType} />
+              )}
+
+              {view === "success" && (
+                <Success goHome={() => { setView('home'); setHistory([]); }} goOrder={() => setView('order')} />
+              )}
+
+              {view === "order" && lastOrder && (
+                <OrderDetails
+                  order={lastOrder}
+                  setOrder={setLastOrder}
+                  nowTick={Date.now()}
+                  goHome={() => { setView('home'); setHistory([]); }}
+                  onCancel={() => {}}
+                />
+              )}
+
+              {view === "cancelled" && (
+                <div className="flex min-h-[40vh] items-center justify-center">
+                  <div className="rounded-2xl border bg-white p-6 shadow-sm text-center">
+                    <div className="text-xl font-semibold mb-2">Deine Bestellung wurde storniert.</div>
+                    <button onClick={() => { setView('home'); setHistory([]); }} className="rounded-xl bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700">↩️ Zur Startseite</button>
+                  </div>
+                </div>
+              )}
+            </main>
+
+            {showCartFab && (
+              <button onClick={() => setView('cart')} className="fixed bottom-4 right-4 flex items-center gap-2 rounded-full bg-emerald-600 px-5 py-3 text-white font-semibold shadow-lg hover:bg-emerald-700" aria-label="Warenkorb öffnen">
+                <span>🛒</span>
+                <span>Warenkorb</span>
+                <span className="ml-1 rounded-full bg-white/20 px-2 py-0.5 text-sm">{itemsCount}</span>
+              </button>
+            )}
+          </div>
+        );
+      }
+
+      function ChooseSingleOrMenu({ currentCategory, addSingleFromCategory, pressMenu }) {
+        const singlePriceLabel = (cat) =>
+          cat === 'tacos' ? currency(PRICES.taco)
+          : cat === 'hotdog' ? currency(PRICES.hotdog)
+          : cat === 'kids' ? '—'
+          : cat === 'drinks' ? 'Wasser 2.– / Süss 3.–'
+          : cat === 'pommes' ? currency(PRICES.pommes)
+          : '';
+        const menuHint = (cat) => (cat === 'pommes' ? 'Für Pommes gibt es kein Menü.' : cat === 'drinks' ? 'Getränke sind einzeln.' : 'Getränk auswählen (Wasser oder Süss)');
+        const labelForCategory = (cat) =>
+          cat === 'tacos' ? '🌮 Tacos'
+          : cat === 'hotdog' ? '🌭 Hotdog'
+          : cat === 'kids' ? '🧒 Kinder Menü'
+          : cat === 'drinks' ? '🥤 Getränke'
+          : cat === 'pommes' ? '🍟 Pommes'
+          : 'Auswahl';
+        return (
+          <div className="space-y-4">
+            <h2 className="text-lg font-semibold">{labelForCategory(currentCategory)} – Auswahl</h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button className="rounded-2xl border px-4 py-6 text-left hover:bg-neutral-50 disabled:opacity-50" onClick={addSingleFromCategory} disabled={currentCategory === 'kids'}>
+                <div className="text-base font-semibold">Einzeln</div>
+                <div className="text-sm text-neutral-600">{singlePriceLabel(currentCategory)}</div>
+                {currentCategory === 'kids' && <div className="mt-1 text-xs text-neutral-500">Für Kinder gibt es nur das Menü.</div>}
+              </button>
+              <button className="rounded-2xl border px-4 py-6 text-left hover:bg-neutral-50 disabled:opacity-50" onClick={pressMenu} disabled={currentCategory === 'pommes' || currentCategory === 'drinks'}>
+                <div className="text-base font-semibold">Menü</div>
+                <div className="text-sm text-neutral-600">{menuHint(currentCategory)}</div>
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      function ChooseDrink({ menuContext, sweetLabel, setSweetLabel, addMenuWithDrink }) {
+        const drinkPriceLabel = (ctx, sweet) =>
+          ctx === 'taco' ? (sweet ? currency(PRICES.tacoMenuSweet) : currency(PRICES.tacoMenuWater))
+          : ctx === 'hotdog' ? (sweet ? currency(PRICES.hotdogMenuSweet) : currency(PRICES.hotdogMenuWater))
+          : ctx === 'kids' ? (sweet ? currency(PRICES.kidsMenuSweet) : currency(PRICES.kidsMenuWater))
+          : sweet ? currency(PRICES.sweetDrink) : currency(PRICES.water);
+        return (
+          <div className="space-y-4">
+            <h2 className="text-lg font-semibold">Getränk wählen</h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button className="rounded-2xl border px-4 py-6 text-left hover:bg-neutral-50" onClick={() => addMenuWithDrink('WATER')}>
+                <div className="text-base font-semibold">🥤 Wasser</div>
+                <div className="text-sm text-neutral-600">{drinkPriceLabel(menuContext, false)}</div>
+              </button>
+              <div className="rounded-2xl border p-4">
+                <div className="text-base font-semibold mb-2">🥤 Süssgetränk</div>
+                <input className="mb-3 w-full rounded-lg border px-3 py-2" placeholder="z. B. Cola, Fanta, Eistee" value={sweetLabel} onChange={(e) => setSweetLabel(e.target.value)} />
+                <button className="w-full rounded-xl border px-4 py-2 hover:bg-neutral-50" onClick={() => addMenuWithDrink('SWEET')}>Auswählen ({drinkPriceLabel(menuContext, true)})</button>
+                {!sweetLabel && <div className="mt-2 text-xs text-neutral-500">Optional: Getränk benennen. Ohne Eingabe steht später "Süssgetränk".</div>}
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      function Cart({ cart, inc, dec, removeItem, cartSubtotal, total, deliveryFee, orderType, setOrderType, buyer, setBuyer, submitOrder }) {
+        const hasItems = cart.length > 0;
+        return (
+          <div className="space-y-6">
+            <h2 className="text-lg font-semibold">🛒 Warenkorb</h2>
+            <div className="rounded-2xl border bg-white p-4 shadow-sm">
+              {cart.length === 0 ? (
+                <p className="text-sm text-neutral-500">Warenkorb ist leer.</p>
+              ) : (
+                <ul className="divide-y">
+                  {cart.map((it) => (
+                    <li key={it.id} className="py-3 flex items-center gap-3">
+                      <div className="mr-auto">
+                        <div className="font-medium leading-tight">{it.name}</div>
+                        {it.note && <div className="text-xs text-neutral-500">{it.note}</div>}
+                        <div className="text-xs text-neutral-600">Einzelpreis: {currency(it.unitPrice)}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button className="rounded-lg border px-2 py-1" onClick={() => dec(it.id)} aria-label="Menge verringern">−</button>
+                        <span className="w-6 text-center tabular-nums">{it.qty}</span>
+                        <button className="rounded-lg border px-2 py-1" onClick={() => inc(it.id)} aria-label="Menge erhöhen">+</button>
+                      </div>
+                      <div className="w-20 text-right tabular-nums">{currency(it.unitPrice * it.qty)}</div>
+                      <button className="rounded-lg border px-2 py-1 text-sm text-red-700 hover:bg-red-50" onClick={() => removeItem(it.id)} aria-label="Entfernen">✕</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="mt-4 space-y-1 text-sm">
+                <div className="flex justify-between"><span>Zwischensumme</span><span className="tabular-nums">{currency(cartSubtotal)}</span></div>
+                {orderType === 'delivery' && (
+                  <div className="flex justify-between text-neutral-600"><span>Lieferung</span><span>{currency(deliveryFee)}</span></div>
+                )}
+                <div className="flex justify-between border-t pt-2 font-semibold"><span>Total</span><span className="tabular-nums">{currency(total)}</span></div>
+              </div>
+            </div>
+
+            {hasItems && (
+              <div className="rounded-2xl border bg-white p-4 shadow-sm">
+                <h3 className="mb-3 text-base font-semibold">Wo möchtest du essen?</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <button className={`rounded-xl border px-4 py-3 text-left hover:bg-neutral-50 ${orderType === 'dinein' ? 'ring-2 ring-emerald-500' : ''}`} onClick={() => setOrderType('dinein')}>
+                    <div className="font-semibold">🪑 Hier essen</div>
+                    <div className="text-sm text-neutral-600">Keine Liefergebühr.</div>
+                  </button>
+                  <button className={`rounded-xl border px-4 py-3 text-left hover:bg-neutral-50 ${orderType === 'delivery' ? 'ring-2 ring-emerald-500' : ''}`} onClick={() => setOrderType('delivery')}>
+                    <div className="font-semibold">🚚 Lieferung</div>
+                    <div className="text-sm text-neutral-600">Lieferung nur in Schönbühl · {currency(PRICES.delivery)}</div>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {orderType && (
+              <div className="rounded-2xl border bg-white p-4 shadow-sm">
+                <h3 className="mb-3 text-base font-semibold">{orderType === 'dinein' ? '👤 Angaben (Hier essen)' : '🚚 Lieferdetails'}</h3>
+                <div className="grid grid-cols-1 gap-3">
+                  <input className="rounded-xl border px-3 py-2" placeholder="Name" value={buyer.name} onChange={(e) => setBuyer({ ...buyer, name: e.target.value })} />
+                  {orderType === 'delivery' && (
+                    <>
+                      <input className="rounded-xl border px-3 py-2" placeholder="Telefon" value={buyer.phone} onChange={(e) => setBuyer({ ...buyer, phone: e.target.value })} />
+                      <textarea className="rounded-xl border px-3 py-2" placeholder="Adresse" rows={2} value={buyer.address} onChange={(e) => setBuyer({ ...buyer, address: e.target.value })} />
+                    </>
+                  )}
+                  <textarea className="rounded-xl border px-3 py-2" placeholder="Bemerkungen (optional)" rows={2} value={buyer.remarks} onChange={(e) => setBuyer({ ...buyer, remarks: e.target.value })} />
+                </div>
+                <div className="mt-4 flex flex-wrap gap-3">
+                  <button className="rounded-xl bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50" disabled={!hasItems || !orderType || !buyer.name || (orderType === 'delivery' && (!buyer.phone || !buyer.address))} onClick={submitOrder}>Bestellen</button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      function Payment({ sending, choosePaymentAndSend, orderType }) {
+        const isDineIn = orderType === 'dinein';
+        return (
+          <div className="space-y-4">
+            <h2 className="text-lg font-semibold">Zahlung auswählen</h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button onClick={() => choosePaymentAndSend('BAR')} className="rounded-2xl border px-4 py-6 text-left hover:bg-neutral-50 disabled:opacity-50" disabled={sending}>
+                <div className="text-base font-semibold">💵 Barzahlung</div>
+                <div className="text-sm text-neutral-600">{isDineIn ? 'An der Kasse bezahlen.' : 'Bei Lieferung in bar bezahlen.'}</div>
+              </button>
+              <button onClick={() => choosePaymentAndSend('TWINT')} className="rounded-2xl border px-4 py-6 text-left hover:bg-neutral-50 disabled:opacity-50" disabled={sending}>
+                <div className="text-base font-semibold">📲 TWINT</div>
+                <div className="text-sm text-neutral-600">{isDineIn ? 'Per QR-Code.' : 'TWINT bei Lieferung/Abgabe.'}</div>
+              </button>
+            </div>
+            {sending && <div className="text-sm text-neutral-600">Sende Bestellung …</div>}
+          </div>
+        );
+      }
+
+      function Success({ goHome, goOrder }) {
+        return (
+          <div className="flex min-h-[40vh] items-center justify-center">
+            <div className="rounded-2xl border bg-white p-6 shadow-sm text-center">
+              <div className="text-2xl font-semibold mb-2">BarakAllahu feek!</div>
+              <div>Deine Bestellung wurde erfolgreich aufgenommen.</div>
+              <div className="mt-4 flex justify-center gap-3">
+                <button onClick={goHome} className="rounded-xl border px-4 py-2 hover:bg-neutral-50">↩️ Zur Startseite</button>
+                <button onClick={goOrder} className="rounded-xl bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700">📦 Deine Bestellung</button>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      function OrderDetails({ order, setOrder, nowTick, onCancel, goHome }) {
+        const liveElapsed = Date.now() - order.createdAt;
+        const elapsed = order.readyAt ? (order.readyAt - order.createdAt) : liveElapsed;
+        const canCancel = canCancelOrder(order.createdAt, Date.now());
+        const remainingMs = Math.max(0, 15 * 60 * 1000 - liveElapsed);
+        const [confirmOpen, setConfirmOpen] = useState(false);
+        const [busy, setBusy] = useState(false);
+
+        const doCancel = async () => {
+          setBusy(true);
+          try {
+            const cancelled = { ...order, status: 'cancelled' };
+            const res = await (async () => {
+              if (!isTelegramConfigured()) return { ok: false, error: "Telegram ist nicht konfiguriert (Token/Chat-ID)." };
+              const text = [
+                "❌ Bestellung STORNIERT",
+                `🧾 ID: ${order.id}`,
+                `🧭 Art: ${order.orderType === 'delivery' ? 'Lieferung' : 'Hier essen'}`,
+                `👤 ${order.buyer.name}${order.orderType === 'delivery' ? ` · ☎️ ${order.buyer.phone}` : ''}`,
+                ...(order.orderType === 'delivery' ? [`🏠 ${order.buyer.address}`] : []),
+                `💳 ${order.payMethod === 'TWINT' ? 'TWINT' : 'Bar'}`,
+                `⏱️ Laufzeit bis Storno: ${formatDuration(Date.now() - order.createdAt)}`
+              ].join("\n");
+              try {
+                const r = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text })});
+                if (!r.ok) return { ok: false, error: `Telegram-Fehler ${r.status}` };
+                const d = await r.json().catch(() => ({}));
+                if (d?.ok === false) return { ok: false, error: d?.description || 'Telegram API Fehler' };
+                return { ok: true };
+              } catch (e) {
+                return { ok: false, error: `Netzwerkfehler: ${e?.message || e}` };
+              }
+            })();
+            if (!res.ok) { alert(res.error || "Konnte Storno-Nachricht nicht senden."); }
+            setOrder(cancelled);
+            window.__setView && window.__setView('cancelled');
+          } finally {
+            setBusy(false);
+            setConfirmOpen(false);
+          }
+        };
+
+        useEffect(() => { window.__setView = (v) => { try { window.setViewFromChild(v); } catch {} } }, []);
+
+        return (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-semibold">📦 Deine Bestellung</h2>
+              <div className="flex items-center gap-2">
+                <StatusBadge status={order.status} />
+                <div className="rounded-full border px-3 py-1 text-sm">⏱️ {formatDuration(elapsed)}</div>
+              </div>
+            </div>
+            <div className="rounded-2xl border bg-white p-4 shadow-sm">
+              <div className="text-sm text-neutral-600">Bestell-ID: <span className="font-mono">{order.id}</span></div>
+              <div className="mt-2 grid grid-cols-1 gap-1 text-sm">
+                <div><b>Kunde:</b> {order.buyer.name}</div>
+                {order.orderType === 'delivery' ? (
+                  <>
+                    <div><b>Telefon:</b> {order.buyer.phone}</div>
+                    <div><b>Adresse:</b> {order.buyer.address}</div>
+                  </>
+                ) : (
+                  <div><b>Art:</b> Hier essen (Vor Ort)</div>
+                )}
+                {order.buyer.remarks && <div><b>Bemerkungen:</b> {order.buyer.remarks}</div>}
+                <div><b>Zahlung:</b> {order.payMethod === 'TWINT' ? 'TWINT' : 'Bar'}</div>
+              </div>
+              <hr className="my-3" />
+              <ul className="divide-y">
+                {order.items.map((it) => (
+                  <li key={it.id} className="py-2 flex justify-between">
+                    <span>{it.name}{it.note ? ` [${it.note}]` : ''} × {it.qty}</span>
+                    <span>{currency(it.unitPrice * it.qty)}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-3 space-y-1 text-sm">
+                <div className="flex justify-between"><span>Zwischensumme</span><span>{currency(order.totals.subtotal)}</span></div>
+                {order.orderType === 'delivery' && <div className="flex justify-between"><span>Lieferung</span><span>{currency(order.totals.delivery)}</span></div>}
+                <div className="flex justify-between border-t pt-2 font-semibold"><span>Total</span><span>{currency(order.totals.total)}</span></div>
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <button onClick={goHome} className="rounded-xl border px-4 py-2 hover:bg-neutral-50">↩️ Zur Startseite</button>
+              {order.status !== 'cancelled' && (
+                <button onClick={() => setConfirmOpen(true)} disabled={!canCancel} className={`ml-auto rounded-xl border px-4 py-2 ${canCancel ? 'text-red-700 hover:bg-red-50' : 'opacity-50 cursor-not-allowed'}`}>
+                  Bestellung stornieren{!canCancel ? ' (Frist abgelaufen)' : ''}
+                </button>
+              )}
+            </div>
+            {canCancel && <div className="text-xs text-neutral-600">Storno möglich für: {formatDuration(remainingMs)}</div>}
+
+            <ConfirmModal
+              open={confirmOpen}
+              title="Bist du dir sicher?"
+              description="Wenn du bestätigst, wird die Bestellung storniert und eine Nachricht gesendet."
+              confirmLabel={busy ? 'Bitte warten…' : 'Ja, stornieren'}
+              cancelLabel="Nein"
+              onCancel={() => setConfirmOpen(false)}
+              onConfirm={busy ? () => {} : doCancel}
+            />
+          </div>
+        );
+      }
+
+      function StatusBadge({ status }) {
+        const label = statusLabel(status);
+        const color = status === 'ready' ? 'bg-indigo-600' : status === 'ack' ? 'bg-emerald-600' : status === 'cancelled' ? 'bg-red-600' : 'bg-amber-600';
+        return <span className={`rounded-full ${color} px-3 py-1 text-xs font-semibold text-white`}>{label}</span>;
+      }
+
+      function Tile({ emoji, title, onClick }) {
+        return (
+          <button onClick={onClick} className="rounded-2xl border bg-white p-6 shadow-sm hover:bg-neutral-50 text-left">
+            <div className="text-3xl">{emoji}</div>
+            <div className="mt-2 text-base font-semibold">{title}</div>
+          </button>
+        );
+      }
+
+      function ConfirmModal({ open, title, description, confirmLabel, cancelLabel, onConfirm, onCancel }) {
+        if (!open) return null;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
+            <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl">
+              <div className="text-lg font-semibold mb-1">{title}</div>
+              {description && <div className="text-sm text-neutral-700 mb-4">{description}</div>}
+              <div className="flex justify-end gap-2">
+                <button onClick={onCancel} className="rounded-xl border px-4 py-2 hover:bg-neutral-50">{cancelLabel || 'Abbrechen'}</button>
+                <button onClick={onConfirm} className="rounded-xl bg-red-600 px-4 py-2 font-semibold text-white hover:bg-red-700">{confirmLabel || 'OK'}</button>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      // --- Self-Tests (dev only) ---
+      (function runSelfTests(){
+        try {
+          console.assert(statusLabel('active') === 'Aktiv', 'statusLabel active');
+          console.assert(statusLabel('ack') === 'Bestellung angekommen!', 'statusLabel ack');
+          console.assert(statusLabel('ready') === 'Bereit', 'statusLabel ready');
+          console.assert(statusLabel('cancelled') === 'Storniert', 'statusLabel cancelled');
+          console.assert(currency(2) === '2.00 CHF', 'currency(2)');
+          console.assert(formatDuration(0) === '00:00:00', 'formatDuration(0)');
+        } catch (e) { console.warn('[SelfTests]', e); }
+      })();
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
